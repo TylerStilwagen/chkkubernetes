@@ -1,0 +1,39 @@
+# Toy app used to prove nodes get replaced during the version bump WITHOUT
+# the app going unavailable — the actual thing you're pitching TP-Link.
+# Watch `kubectl get pods -o wide -w` during the node-group update and confirm
+# you never drop below minAvailable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pdb-demo
+  labels:
+    app: pdb-demo
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: pdb-demo
+  template:
+    metadata:
+      labels:
+        app: pdb-demo
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27
+          ports:
+            - containerPort: 80
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: pdb-demo
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: pdb-demo
