@@ -1,0 +1,147 @@
+# .github/workflows/upgrade-apply.yml
+#
+# Triggered by merge to main touching terraform/. Sequence:
+#
+#   backup -> terraform apply (control plane + addons in one graph,
+#   ordering handled by the module's before_compute/dependency wiring)
+#   -> watch Karpenter drift-replace the nodes with a circuit breaker
+#   -> validation suite -> notify.
+#
+# Terraform apply here does the heavy lifting AWS-side: EKS upgrades the
+# control plane in-place, then the module updates each addon to its
+# pinned version. Karpenter node replacement starts on its own as soon
+# as the control plane reports the new version (drift detection) -- the
+# watch step doesn't trigger it, it supervises it.
+
+name: upgrade-apply
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: us-east-1
+  EKS_CLUSTER_NAME: prod-main
+  TF_DIR: terraform
+
+concurrency:
+  group: upgrade-apply-prod
+  cancel-in-progress: false # never kill a half-done upgrade
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Velero backup + wait
+        run: |
+          aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION}
+          BACKUP="pre-upgrade-$(date +%Y%m%d-%H%M%S)"
+          velero backup create "$BACKUP" --wait --ttl 168h
+          PHASE=$(velero backup get "$BACKUP" -o json | jq -r .status.phase)
+          if [ "$PHASE" != "Completed" ]; then
+            echo "::error::Backup phase=$PHASE -- refusing to proceed with upgrade"
+            exit 1
+          fi
+
+  apply:
+    needs: backup
+    runs-on: ubuntu-latest
+    environment: production   # optional extra approval gate; remove for
+                              # full automation after the process has
+                              # earned trust on lower environments
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform apply
+        working-directory: ${{ env.TF_DIR }}
+        # Control plane upgrades take 10-25 min; addon updates follow.
+        # Job-level timeout below is the outer bound.
+        timeout-minutes: 90
+        run: |
+          terraform init -input=false
+          terraform apply -input=false -auto-approve
+
+  node-rollout:
+    needs: apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 480 # long window: disruption budgets intentionally
+                         # slow the rollout (overnight schedule)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Supervise Karpenter drift rollout
+        run: |
+          aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION}
+          pip install kubernetes
+          python validation/watch_node_rollout.py \
+            --target-version $(grep -oP 'cluster_version\s*=\s*"\K[0-9]+\.[0-9]+' ${TF_DIR}/main.tf) \
+            --stall-timeout-minutes 60 \
+            --max-total-hours 8
+
+  validate:
+    needs: node-rollout
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Smoke tests + conformance
+        run: |
+          aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION}
+          pip install kubernetes requests
+          python validation/smoke_tests.py --config validation/smoke_config.yaml
+          # quick-mode conformance (~15 min) -- full mode takes hours,
+          # save that for staging rehearsals
+          sonobuoy run --mode quick --wait
+          sonobuoy results $(sonobuoy retrieve) | tee sonobuoy.txt
+          grep -q "Status: passed" sonobuoy.txt
+
+  notify:
+    needs: [apply, node-rollout, validate]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify outcome
+        run: |
+          if [ "${{ needs.validate.result }}" = "success" ]; then
+            STATUS="✅ Cluster upgrade completed and validated"
+          else
+            STATUS="🔴 Cluster upgrade FAILED at: apply=${{ needs.apply.result }} nodes=${{ needs.node-rollout.result }} validate=${{ needs.validate.result }} -- human needed"
+          fi
+          curl -X POST -H 'Content-type: application/json' \
+            --data "{\"text\":\"${STATUS} (${EKS_CLUSTER_NAME})\"}" \
+            ${{ secrets.SLACK_WEBHOOK_URL }}
+          # swap/add SES for the email notice variant

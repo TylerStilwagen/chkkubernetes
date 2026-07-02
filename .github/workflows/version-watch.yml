@@ -1,0 +1,113 @@
+# .github/workflows/version-watch.yml
+#
+# The first human touchpoint. Weekly: checks whether the cluster's
+# current version is approaching EOL / a new stable hop is available
+# (with a soak window -- never propose a minor that's less than
+# soak_days old), and if so opens a PR editing exactly one line
+# (cluster_version in terraform/main.tf) and emails the notice.
+#
+# Opening that PR triggers upgrade-plan.yml, which resolves addon
+# versions and runs preflight -- so by the time the engineer reads the
+# email, the PR already contains the full diff and readiness report.
+# Their entire job is: read, merge.
+
+name: version-watch
+
+on:
+  schedule:
+    - cron: "0 8 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  TF_DIR: terraform
+  SOAK_DAYS: 60 # don't propose a minor released fewer than this many days ago
+
+jobs:
+  check-and-propose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+
+      - name: Determine current and candidate versions
+        id: check
+        run: |
+          python - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os, re, requests
+          from datetime import date, datetime, timedelta
+
+          tf = open(f"{os.environ['TF_DIR']}/main.tf").read()
+          current = re.search(r'cluster_version\s*=\s*"(\d+\.\d+)"', tf).group(1)
+
+          cycles = requests.get(
+              "https://endoflife.date/api/amazon-eks.json", timeout=10
+          ).json()
+          soak = timedelta(days=int(os.environ["SOAK_DAYS"]))
+          today = date.today()
+
+          cur_minor = int(current.split(".")[1])
+          next_minor = f"1.{cur_minor + 1}"
+
+          candidate = next(
+              (c for c in cycles if c["cycle"] == next_minor), None
+          )
+          proposable = False
+          if candidate:
+              released = datetime.strptime(
+                  candidate["releaseDate"], "%Y-%m-%d"
+              ).date()
+              proposable = (today - released) >= soak
+
+          cur_cycle = next((c for c in cycles if c["cycle"] == current), {})
+          eol = cur_cycle.get("eol", "unknown")
+
+          print(f"current={current}")
+          print(f"target={next_minor}")
+          print(f"proposable={'true' if proposable else 'false'}")
+          print(f"current_eol={eol}")
+          EOF
+
+      - name: Bump cluster_version in terraform
+        if: steps.check.outputs.proposable == 'true'
+        run: |
+          sed -i 's/cluster_version = "${{ steps.check.outputs.current }}"/cluster_version = "${{ steps.check.outputs.target }}"/' \
+            ${TF_DIR}/main.tf
+
+      - name: Open upgrade PR
+        if: steps.check.outputs.proposable == 'true'
+        id: pr
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: auto/eks-${{ steps.check.outputs.target }}
+          title: "Upgrade EKS ${{ steps.check.outputs.current }} → ${{ steps.check.outputs.target }}"
+          commit-message: "chore: bump cluster_version to ${{ steps.check.outputs.target }}"
+          body: |
+            Automated version bump proposal.
+
+            - Current: **${{ steps.check.outputs.current }}** (EKS standard support ends: ${{ steps.check.outputs.current_eol }})
+            - Target: **${{ steps.check.outputs.target }}** (past the ${{ env.SOAK_DAYS }}-day soak window)
+
+            On this PR, `upgrade-plan.yml` will:
+            1. Resolve and commit recommended addon versions for ${{ steps.check.outputs.target }}
+            2. Run pluto/kubent/popeye preflight against the target version
+            3. Post the terraform plan and readiness report below
+
+            Merging this PR triggers the full automated upgrade
+            (backup → apply → Karpenter node rollout → validation).
+
+      - name: Send scheduling notice email
+        if: steps.check.outputs.proposable == 'true'
+        run: |
+          # Example via AWS SES; swap for your provider. Requires SES
+          # send perms on the OIDC role, or use a Slack webhook instead.
+          aws ses send-email \
+            --from platform-bot@example.com \
+            --destination "ToAddresses=platform-team@example.com" \
+            --message "Subject={Data='[Scheduled] EKS upgrade ${{ steps.check.outputs.current }} → ${{ steps.check.outputs.target }} proposed'},Body={Text={Data='Upgrade PR opened: ${{ steps.pr.outputs.pull-request-url }} — review the plan and readiness report, then merge to execute.'}}"

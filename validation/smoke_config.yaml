@@ -1,0 +1,30 @@
+# validation/smoke_config.yaml
+# Declarative post-upgrade validation targets. Add your actual critical
+# workloads and public endpoints -- this file is the definition of
+# "the upgrade worked."
+
+workloads:
+  - namespace: production
+    name: api-gateway
+    kind: Deployment
+  - namespace: production
+    name: web-frontend
+    kind: Deployment
+  - namespace: production
+    name: postgres
+    kind: StatefulSet
+  - namespace: kube-system
+    name: coredns
+    kind: Deployment
+
+endpoints:
+  - url: https://api.example.com/healthz
+    expect_status: 200
+    timeout_seconds: 10
+  - url: https://www.example.com/
+    expect_status: 200
+
+# Some clusters always have a couple of flaky pods; set a realistic floor
+# rather than 0 if that's your reality, so validation reflects regression
+# not pre-existing noise.
+max_crashlooping_pods: 0

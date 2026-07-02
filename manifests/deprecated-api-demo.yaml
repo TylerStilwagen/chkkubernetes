@@ -1,0 +1,22 @@
+# Deliberately deprecated/removed apiVersion so Pluto (and, if your cluster
+# version still accepts it, kubent) has something real to flag.
+# `policy/v1beta1` PodDisruptionBudget was removed in Kubernetes 1.25 — any
+# 1.35 cluster will reject a live `kubectl apply` of this outright, which is
+# itself a fine talking point: this is exactly what EKS Upgrade Insights and
+# Pluto/kubent exist to catch BEFORE an upgrade, not discover the hard way
+# during one.
+#
+# Run the STATIC scan against this file (works regardless of cluster version):
+#   pluto detect-files -d manifests/
+#
+# Do not `kubectl apply` this on a real cluster expecting it to succeed —
+# the apiserver will reject it. That rejection IS the demo.
+apiVersion: policy/v1beta1
+kind: PodDisruptionBudget
+metadata:
+  name: deprecated-pdb-demo
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: pdb-demo
